@@ -44,8 +44,11 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use aws_config::default_provider::credentials::DefaultCredentialsChain;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::config::Credentials;
+use aws_sdk_s3::config::ProvideCredentials;
+use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream as S3ByteStream;
 use bytes::Bytes;
@@ -69,30 +72,59 @@ pub struct S3Store {
 impl S3Store {
     /// Build a store from `walgit-config::StoreConfig`.
     ///
-    /// Credentials are read from the env vars named in
-    /// `cfg.s3.access_key_env` / `cfg.s3.secret_key_env`
-    /// (defaults `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`), plus
-    /// `AWS_SESSION_TOKEN` when present.
-    pub fn new(cfg: &walgit_config::StoreConfig) -> anyhow::Result<Self> {
-        let access_key = std::env::var(&cfg.s3.access_key_env).map_err(|_| {
-            anyhow::anyhow!("s3: env var {} not set (access key)", cfg.s3.access_key_env)
-        })?;
-        let secret_key = std::env::var(&cfg.s3.secret_key_env).map_err(|_| {
-            anyhow::anyhow!("s3: env var {} not set (secret key)", cfg.s3.secret_key_env)
-        })?;
-
-        let creds = static_credentials(
-            &access_key,
-            &secret_key,
-            std::env::var("AWS_SESSION_TOKEN").ok(),
-        );
+    /// When the env var named in `cfg.s3.access_key_env` (default
+    /// `AWS_ACCESS_KEY_ID`) is set, credentials are static: that var, the
+    /// one named in `cfg.s3.secret_key_env` (default `AWS_SECRET_ACCESS_KEY`),
+    /// and `AWS_SESSION_TOKEN` when present. They are never refreshed.
+    ///
+    /// When it is unset, credentials come from the AWS SDK's default chain
+    /// (profile, SSO, web identity, ECS/EKS container credentials, EC2
+    /// instance metadata), which refreshes them before they expire, so an
+    /// instance role or IRSA works for a long-running server. The chain is
+    /// asked once here so a host with no credentials fails at startup.
+    pub async fn new(cfg: &walgit_config::StoreConfig) -> anyhow::Result<Self> {
         let region = aws_sdk_s3::config::Region::new(cfg.s3.region.clone());
 
         let mut s3_config = aws_sdk_s3::Config::builder()
-            .region(region)
-            .credentials_provider(creds)
+            .region(region.clone())
             .force_path_style(cfg.s3.force_path_style)
             .behavior_version_latest();
+
+        if let Ok(access_key) = std::env::var(&cfg.s3.access_key_env) {
+            let secret_key = std::env::var(&cfg.s3.secret_key_env).map_err(|_| {
+                anyhow::anyhow!(
+                    "s3: env var {} is set but {} is not (secret key)",
+                    cfg.s3.access_key_env,
+                    cfg.s3.secret_key_env
+                )
+            })?;
+            tracing::info!(
+                access_key_env = %cfg.s3.access_key_env,
+                "s3: static credentials from the environment"
+            );
+            s3_config = s3_config.credentials_provider(static_credentials(
+                &access_key,
+                &secret_key,
+                std::env::var("AWS_SESSION_TOKEN").ok(),
+            ));
+        } else {
+            let chain = DefaultCredentialsChain::builder()
+                .region(region)
+                .build()
+                .await;
+            let first = chain.provide_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "s3: {} is not set and the AWS default credential chain found none: {}",
+                    cfg.s3.access_key_env,
+                    DisplayErrorContext(&e)
+                )
+            })?;
+            tracing::info!(
+                expiry = ?first.expiry(),
+                "s3: refreshing credentials from the AWS default chain"
+            );
+            s3_config = s3_config.credentials_provider(chain);
+        }
 
         if !cfg.s3.endpoint.is_empty() {
             s3_config = s3_config.endpoint_url(&cfg.s3.endpoint);
